@@ -498,6 +498,7 @@ void kick_client(void *arg){
     pthread_rwlock_wrlock(&clients_lock);
     Client *sender = find_client(&cr->sender);
     if(sender == NULL){
+        pthread_rwlock_unlock(&clients_lock);
         reply_client(cr, "You are not connected.");
         return;
     }
