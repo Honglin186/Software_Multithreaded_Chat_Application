@@ -49,7 +49,7 @@ int history_count = 0;
 unsigned long next_client_id = 0;
 
 pthread_rwlock_t clients_lock = PTHREAD_RWLOCK_INITIALIZER;
-pthread_rwlock_t history_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_rwlock_t history_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 
 void reply_client(Request *cr, char *message){
@@ -180,12 +180,14 @@ void remove_client(Client *target){
 }
 
 void add_history(char *message){
-    pthread_rwlock_rdlock(&history_lock);
+    pthread_rwlock_wrlock(&history_lock);
+
     snprintf(history[history_next], BUFFER_SIZE, "%s", message);
     history_next = (history_next + 1) % HISTORY_SIZE;
     if(history_count < HISTORY_SIZE){
         history_count++;
     }
+
     pthread_rwlock_unlock(&history_lock);
 }
 
@@ -199,9 +201,7 @@ void record_activity(Request *cr){
     }
     
     if(c->waiting_ping == 1){
-        remove_activity(&waiting_clients, c);
         c->last_active_time = current_time();
-        insert_activity(&waiting_clients, c);
     }
     else{
         remove_activity(&active_clients, c);
@@ -213,16 +213,28 @@ void record_activity(Request *cr){
 
 void refresh_activity(Request *cr){
     pthread_rwlock_wrlock(&clients_lock);
+
     Client *c = find_client(&cr->sender);
-    
+    if(c == NULL || c->waiting_ping == 0){
+        pthread_rwlock_unlock(&clients_lock);
+        return;
+    }
+
     remove_activity(&waiting_clients, c);
     c->last_active_time = current_time();
     c->waiting_ping = 0;
     c->ping_sent_time = 0;
     insert_activity(&active_clients, c);
+
     pthread_rwlock_unlock(&clients_lock);
 }
 
+int valid_username(char name[]){
+    if (strchr(name,' ') != NULL || strchr(name,'$') != NULL || name[0] == '\0'){
+        return 0;
+    }
+    return 1;
+}
 
 
 void connect_client(void *arg){
@@ -238,6 +250,11 @@ void connect_client(void *arg){
     if(find_client_by_name(cr->text) != NULL){
         pthread_rwlock_unlock(&clients_lock);
         reply_client(cr, "Username already exists.");
+        return;
+    }
+    if(valid_username(cr->text) != 1){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "Invalid username.");
         return;
     }
 
@@ -261,7 +278,6 @@ void connect_client(void *arg){
 
     c->next = clients;
     clients = c;
-    pthread_rwlock_unlock(&clients_lock);
 
     snprintf(message, sizeof(message), "Hi %s, you have successfully connected to the chat\n", cr->text);
     reply_client(cr, message);
@@ -281,6 +297,7 @@ void connect_client(void *arg){
         }
     }
     pthread_rwlock_unlock(&history_lock);
+    pthread_rwlock_unlock(&clients_lock);
 }
 
 void say_client(void *arg){
@@ -289,7 +306,17 @@ void say_client(void *arg){
     pthread_rwlock_rdlock(&clients_lock);
     Client *c = find_client(&cr->sender);
 
-    if(c != NULL){
+    if(c == NULL){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "You are not connected.");
+        return;
+    }
+    else if(cr->text == '\0'){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "Message cannot be empty.");
+        return;
+    }
+    else{
         Client *clients_list = clients;
         char message[BUFFER_SIZE];
         snprintf(message, sizeof(message), "%s: %s\n", c->name, cr->text);
@@ -313,7 +340,17 @@ void sayto_client(void *arg){
     char *p = strchr(cr->text, ' ');
     Client *c_sender = find_client(&cr->sender);
 
-    if(p != NULL){
+    if(c_sender == NULL){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "You are not connected.");
+        return;
+    }
+    if(p == NULL){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "Invalid sayto command.");
+        return;
+    }
+    else{
         size_t len_c = p - cr->text;
         char *start_point_r = p + 1;
         while(isspace((unsigned char)*start_point_r)){
@@ -323,6 +360,20 @@ void sayto_client(void *arg){
         target_client[len_c] = '\0';
 
         Client *c_target = find_client_by_name(target_client);
+        if(c_target == NULL){
+            pthread_rwlock_unlock(&clients_lock);
+            reply_client(cr, "Client not found.");
+            return;
+        }
+        if(*start_point_r == '\0'){
+            pthread_rwlock_unlock(&clients_lock);
+            reply_client(cr, "Message cannot be empty.");
+            return;
+        }
+        if(check_if_muted(c_target->muted_clients, c_sender->id)){
+            pthread_rwlock_unlock(&clients_lock);
+            return;
+        }
         snprintf(message, sizeof(message), "%s: %s\n", c_sender->name, start_point_r);
         udp_socket_write(cr->sd, &c_target->address ,message, strlen(message) + 1);
     }
@@ -350,6 +401,23 @@ void rename_client(void *arg){
 
     pthread_rwlock_wrlock(&clients_lock);
     Client *c = find_client(&cr->sender);
+    if(c == NULL){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "You are not connected.");
+        return;
+    }
+    if(valid_username(cr->text) != 1){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "Invalid username.");
+        return;
+    }
+
+    Client *target = find_client_by_name(cr->text);
+    if(target != NULL && target != c){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "Username already exists.");
+        return;
+    }
     strcpy(c->name,cr->text);
     pthread_rwlock_unlock(&clients_lock);
 
@@ -363,7 +431,21 @@ void mute_client(void *arg){
     pthread_rwlock_wrlock(&clients_lock);
     Client *sender = find_client(&cr->sender);
     Client *target = find_client_by_name(cr->text);
+    if(sender == NULL || target == NULL){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "Client not found.");
+        return;
+    }
+    if(check_if_muted(sender->muted_clients, target->id)){
+        pthread_rwlock_unlock(&clients_lock);
+        return;
+    }
     MutedClient *m = calloc(1, sizeof(*m));
+    if(m == NULL){
+        pthread_rwlock_unlock(&clients_lock);
+        perror("calloc");
+        return;
+    }
     m->id = target->id;
     m->next = sender->muted_clients;
     sender->muted_clients = m;
@@ -377,6 +459,11 @@ void unmute_client(void *arg){
     pthread_rwlock_wrlock(&clients_lock);
     Client *sender = find_client(&cr->sender);
     Client *target = find_client_by_name(cr->text);
+    if(sender == NULL || target == NULL){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "Client not found.");
+        return;
+    }
     MutedClient *m = sender->muted_clients;
     MutedClient *previous_m = NULL;
 
@@ -388,6 +475,8 @@ void unmute_client(void *arg){
             else{
                 previous_m->next = m->next;
             }
+            free(m);
+            break;
         }
         previous_m = m;
         m = m->next;
@@ -397,13 +486,24 @@ void unmute_client(void *arg){
 
 void kick_client(void *arg){
     Request *cr = (Request *) arg;
+    Client *sender = find_client(&cr->sender);
     if(ntohs(cr->sender.sin_port) != 6666){
         reply_client(cr, "No Permission.");
         return;
     }
+    if(sender == NULL){
+        reply_client(cr, "You are not connected.");
+        return;
+    }
+    
 
     pthread_rwlock_wrlock(&clients_lock);
     Client *target = find_client_by_name(cr->text);
+    if(target == NULL){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "Client not found.");
+        return;
+    }
     char message_to_target[BUFFER_SIZE], broadcast_message[BUFFER_SIZE];
     snprintf(message_to_target, sizeof(message_to_target), "You have been removed from the chat.\n");
     snprintf(broadcast_message, sizeof(broadcast_message), "%s has been removed from the chat.\n", target->name);
@@ -461,9 +561,14 @@ void *worker_thread(void *arg){
     if(p != NULL){
         size_t len_c = p - cr->text;
         char *start_point_r = p + 1;
-        while(isspace((unsigned char)*start_point_r)){
+        char *end_point = cr->text + strlen(cr->text);
+        while(*start_point_r == ' ' || *start_point_r == '\t'){
             start_point_r++;
         }
+        while(end_point > cr->text && end_point[-1] == ' '){
+            end_point--;
+        }
+        *end_point = '\0';
         memcpy(client_command, cr->text, len_c);
         client_command[len_c] = '\0';
 
@@ -572,8 +677,18 @@ int main(int argc, char *argv[]){
     pthread_t listener;
     pthread_t ping;
 
-    pthread_create(&listener, NULL, listener_thread, &sd);
-    pthread_create(&ping, NULL, ping_thread, &sd);
+    int rc = pthread_create(&listener, NULL, listener_thread, &sd);
+    if(rc != 0){
+        fprintf(stderr, "Listener thread: %s\n", strerror(rc));
+        close(sd);
+        return EXIT_FAILURE;
+    }
+
+    rc = pthread_create(&ping, NULL, ping_thread, &sd);
+    if(rc != 0){
+        fprintf(stderr, "Ping thread: %s\n", strerror(rc));
+        return EXIT_FAILURE;
+    }
     pthread_join(listener, NULL);
     pthread_join(ping,NULL);
 
