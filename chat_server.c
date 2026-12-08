@@ -34,6 +34,7 @@ typedef struct Request {
     struct sockaddr_in sender;
     char text[BUFFER_SIZE];
     int sd;
+    unsigned long broadcast_ticket;
 } Request;
 
 
@@ -50,6 +51,9 @@ unsigned long next_client_id = 0;
 
 pthread_rwlock_t clients_lock = PTHREAD_RWLOCK_INITIALIZER;
 pthread_rwlock_t history_lock = PTHREAD_RWLOCK_INITIALIZER;
+pthread_mutex_t broadcast_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t broadcast_turn = PTHREAD_COND_INITIALIZER;
+unsigned long serving_ticket = 0;
 
 
 void reply_client(Request *cr, char *message){
@@ -311,7 +315,7 @@ void say_client(void *arg){
         reply_client(cr, "You are not connected.");
         return;
     }
-    else if(cr->text == '\0'){
+    else if(cr->text[0] == '\0'){
         pthread_rwlock_unlock(&clients_lock);
         reply_client(cr, "Message cannot be empty.");
         return;
@@ -486,18 +490,17 @@ void unmute_client(void *arg){
 
 void kick_client(void *arg){
     Request *cr = (Request *) arg;
-    Client *sender = find_client(&cr->sender);
     if(ntohs(cr->sender.sin_port) != 6666){
         reply_client(cr, "No Permission.");
         return;
     }
+
+    pthread_rwlock_wrlock(&clients_lock);
+    Client *sender = find_client(&cr->sender);
     if(sender == NULL){
         reply_client(cr, "You are not connected.");
         return;
     }
-    
-
-    pthread_rwlock_wrlock(&clients_lock);
     Client *target = find_client_by_name(cr->text);
     if(target == NULL){
         pthread_rwlock_unlock(&clients_lock);
@@ -585,7 +588,17 @@ void *worker_thread(void *arg){
     }
     else if(strcmp(client_command, "say") == 0){
         strcpy(cr->text, client_request);
+        pthread_mutex_lock(&broadcast_lock);
+
+    // wait until it is this request's turn
+        while(cr->broadcast_ticket != serving_ticket){
+            pthread_cond_wait(&broadcast_turn, &broadcast_lock);
+        }
+
         say_client(cr);
+        serving_ticket++;
+        pthread_cond_broadcast(&broadcast_turn);
+        pthread_mutex_unlock(&broadcast_lock);
     }
     else if(strcmp(client_command, "sayto") == 0){
         strcpy(cr->text, client_request);
@@ -622,6 +635,7 @@ void *worker_thread(void *arg){
 
 void *listener_thread(void *arg){
     int sd = *(int *)arg;
+    unsigned long next_ticket = 0;
     printf("Listener thread started on port %d\n", SERVER_PORT);
     while (1) {
         // Storage for request and response messages
@@ -654,7 +668,13 @@ void *listener_thread(void *arg){
             continue;
         }
         record_activity(client_requests);
-
+        
+        // check whether this is a broadcast request
+        int is_broadcast = strncmp(client_requests->text, "say$", 4) == 0;
+        // assign a ticket
+        if(is_broadcast){
+            client_requests->broadcast_ticket = next_ticket;
+        }
 
         pthread_t worker;
         rc = pthread_create(&worker, NULL, worker_thread, client_requests);
@@ -662,6 +682,9 @@ void *listener_thread(void *arg){
             fprintf(stderr, "pthread_create: %s\n", strerror(rc));
             free(client_requests);
             continue;
+        }
+        if(is_broadcast == 1){
+            next_ticket++;
         }
         pthread_detach(worker);
     }
