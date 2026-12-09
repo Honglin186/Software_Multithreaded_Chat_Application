@@ -1,56 +1,104 @@
-
 #include <stdio.h>
+#include <stdlib.h>
+#include <pthread.h>
 #include "udp.h"
 
-#define CLIENT_PORT 10000
+#define ADMIN_PORT 6666
+#define CHAT_LOG "iChat.txt"
 
-// client code
-int main(int argc, char *argv[])
+//shared by all threads
+static int sd;
+static struct sockaddr_in server_addr;
+
+static void send_to_server(const char *text)
 {
-    // This function opens a UDP socket,
-    // binding it to all IP interfaces of this machine,
-    // and port number CLIENT_PORT.
-    // (See details of the function in udp.h)
-    int sd = udp_socket_open(CLIENT_PORT);
+    udp_socket_write(sd, &server_addr, (char *)text, strlen(text) + 1);
+}
 
-    // Variable to store the server's IP address and port
-    // (i.e. the server we are trying to contact).
-    // Generally, it is possible for the responder to be
-    // different from the server requested.
-    // Although, in our case the responder will
-    // always be the same as the server.
-    struct sockaddr_in server_addr, responder_addr;
-
-    // Initializing the server's address.
-    // We are currently running the server on localhost (127.0.0.1).
-    // You can change this to a different IP address
-    // when running the server on a different machine.
-    // (See details of the function in udp.h)
-    int rc = set_socket_addr(&server_addr, "127.0.0.1", SERVER_PORT);
-
-    // Storage for request and response messages
-    char client_request[BUFFER_SIZE], server_response[BUFFER_SIZE];
-
-    // Demo code (remove later)
-    strcpy(client_request, "conn$ Alice");
-
-    // This function writes to the server (sends request)
-    // through the socket at sd.
-    // (See details of the function in udp.h)
-    rc = udp_socket_write(sd, &server_addr, client_request, BUFFER_SIZE);
-
-    if (rc > 0)
-    {
-        // This function reads the response from the server
-        // through the socket at sd.
-        // In our case, responder_addr will simply be
-        // the same as server_addr.
-        // (See details of the function in udp.h)
-        int rc = udp_socket_read(sd, &responder_addr, server_response, BUFFER_SIZE);
-
-        // Demo code (remove later)
-        printf("server_response: %s", server_response);
+//listener thread: appends every server message to iChat.txt
+//watch live with: tail -f iChat.txt
+static void *listener_thread(void *arg)
+{
+    (void)arg;
+    FILE *log = fopen(CHAT_LOG, "a");
+    if (log == NULL) {
+        perror("fopen " CHAT_LOG);
+        exit(EXIT_FAILURE);
     }
 
+    char buffer[BUFFER_SIZE];
+    struct sockaddr_in responder_addr;
+
+    while (1) {
+        int rc = udp_socket_read(sd, &responder_addr, buffer, BUFFER_SIZE - 1);
+        if (rc <= 0) {
+            continue;
+        }
+        buffer[rc] = '\0';
+        buffer[strcspn(buffer, "\r\n")] = '\0';
+
+        fprintf(log, "%s\n", buffer);
+        fflush(log);   //write now, so tail -f shows it immediately
+    }
+
+    fclose(log);
+    return NULL;
+}
+
+//sender thread: send each typed line to the server
+static void *sender_thread(void *arg)
+{
+    (void)arg;
+    char line[BUFFER_SIZE];
+
+    while (fgets(line, sizeof(line), stdin) != NULL) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (line[0] != '\0') {
+            send_to_server(line);
+        }
+    }
+    return NULL;
+}
+
+//stop with error if thread can't be created
+static void create_thread(pthread_t *t, void *(*fn)(void *))
+{
+    int rc = pthread_create(t, NULL, fn, NULL);
+    if (rc != 0) {
+        fprintf(stderr, "pthread_create: %s\n", strerror(rc));
+        exit(EXIT_FAILURE);
+    }
+}
+
+int main(int argc, char *argv[])
+{
+    //Usage: ./chat_client [port] [server_ip]
+    //if no port the OS picks any free port
+    //port 6666: this client is the admin and may use kick$
+    int port = (argc > 1) ? atoi(argv[1]) : 0;
+    const char *server_ip = (argc > 2) ? argv[2] : "127.0.0.1";
+
+    sd = udp_socket_open(port);
+    assert(sd > -1);
+
+    if (set_socket_addr(&server_addr, server_ip, SERVER_PORT) != 0) {
+        fprintf(stderr, "Invalid server IP: %s\n", server_ip);
+        return 1;
+    }
+
+    //ask OS which port we got
+    struct sockaddr_in my_addr;
+    socklen_t len = sizeof(my_addr);
+    getsockname(sd, (struct sockaddr *)&my_addr, &len);
+    int my_port = ntohs(my_addr.sin_port);
+
+    printf("Client on port %d%s\n", my_port, my_port == ADMIN_PORT ? " (admin)" : "");
+    printf("Chat appears in %s (run: tail -f %s). Start with  conn$ YourName\n", CHAT_LOG, CHAT_LOG);
+
+    pthread_t listener, sender;
+    create_thread(&listener, listener_thread);
+    create_thread(&sender, sender_thread);
+
+    pthread_join(sender, NULL);
     return 0;
 }
