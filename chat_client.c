@@ -15,6 +15,13 @@ static void send_to_server(const char *text)
     udp_socket_write(sd, &server_addr, (char *)text, strlen(text) + 1);
 }
 
+// 1 if this server message means our session is over
+static int is_final_message(const char *msg)
+{
+    return strncmp(msg, "Disconnected. Bye!", 18) == 0 ||
+           strncmp(msg, "You have been removed from the chat", 35) == 0;
+}
+
 //listener thread: appends every server message to iChat.txt
 //watch live with: tail -f iChat.txt
 static void *listener_thread(void *arg)
@@ -37,15 +44,26 @@ static void *listener_thread(void *arg)
         buffer[rc] = '\0';
         buffer[strcspn(buffer, "\r\n")] = '\0';
 
+        //server checking we're still here
+        if (strcmp(buffer, "ping$") == 0) {
+            send_to_server("ret-ping$");
+            continue;
+        }
+
         fprintf(log, "%s\n", buffer);
         fflush(log);   //write now, so tail -f shows it immediately
+
+        if (is_final_message(buffer)) {
+            printf("%s\n", buffer);   //show in typing terminal too
+            break;
+        }
     }
 
     fclose(log);
     return NULL;
 }
 
-//sender thread: send each typed line to the server
+//sender thread: send each typed line to server
 static void *sender_thread(void *arg)
 {
     (void)arg;
@@ -57,10 +75,12 @@ static void *sender_thread(void *arg)
             send_to_server(line);
         }
     }
+    //Ctrl+D: leave properly so the server removes us straight away
+    send_to_server("disconn$");
     return NULL;
 }
 
-//stop with error if thread can't be created
+//stop with error if thread cannot be created
 static void create_thread(pthread_t *t, void *(*fn)(void *))
 {
     int rc = pthread_create(t, NULL, fn, NULL);
@@ -99,6 +119,9 @@ int main(int argc, char *argv[])
     create_thread(&listener, listener_thread);
     create_thread(&sender, sender_thread);
 
-    pthread_join(sender, NULL);
+    pthread_detach(sender);   // it may be stuck in fgets when we finish
+    pthread_join(listener, NULL);
+
+    close(sd);
     return 0;
 }
