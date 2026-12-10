@@ -765,7 +765,7 @@ void *ping_thread(void *arg){
 
 void *worker_thread(void *arg){
     Request *cr = (Request *) arg;
-    
+
     pthread_mutex_lock(&request_lock);
     while(has_earlier_request(cr)){
         pthread_cond_wait(&request_changed, &request_lock);
@@ -792,7 +792,7 @@ void *worker_thread(void *arg){
         memcpy(client_request, start_point_r, strlen(start_point_r) + 1);
     }
     else{
-        free(cr);
+        finish_request(cr);
         return NULL;
     }
 
@@ -847,7 +847,7 @@ void *worker_thread(void *arg){
     }
 
 
-    free(cr);
+    finish_request(cr);
     return NULL;
 }
 
