@@ -5,12 +5,14 @@
 #include <ctype.h>
 #include <time.h>
 #include <sys/random.h>
+#include <errno.h>
 
 #define HISTORY_SIZE 15
 #define INACTIVE_TIME 300
 #define PING_TIMEOUT 10
 #define TOKEN_BYTES 32
 #define TOKEN_LEN 64
+#define STATE_FILE "accounts.txt"
 
 
 
@@ -61,8 +63,16 @@ typedef struct Request {
     struct Request *older;
 } Request;
 
+typedef struct HistoryBackup{
+    Account *account;
+    int slot;
+    int old_count;
+    HistoryEntry old_entry;
+} HistoryBackup;
+
 
 #include "avl_tree.c"
+#include "tcp.c"
 
 
 Client *clients = NULL;
@@ -351,6 +361,128 @@ void finish_request(Request *cr){
     free(cr);
 }
 
+int save_accounts(void){
+    char temp[] = STATE_FILE ".XXXXXX";
+    int fd = mkstemp(temp);
+    if(fd == -1){
+        return -1;
+    }
+
+    FILE *file = fdopen(fd, "w");
+    if(file == NULL){
+        close(fd);
+        unlink(temp);
+        return -1;
+    }
+
+    Account *a = accounts;
+    while(a != NULL){
+        fprintf(file, "A %lu %s %s\n", a->id, a->name, a->token);
+        MutedClient *m = a->muted_clients;
+        while(m != NULL){
+            fprintf(file, "M %lu\n", m->id);
+            m = m->next;
+        }
+        int p = (a->history_next + HISTORY_SIZE - a->history_count) % HISTORY_SIZE;
+        for(int i = 0; i < a->history_count; i++){
+            HistoryEntry *entry = &a->history[p];
+            fprintf(file, "H %lu %s", entry->sender_id, entry->text);
+            p = (p + 1) % HISTORY_SIZE;
+        }
+        a = a->next;
+    }
+    fputs("END\n", file);
+
+    int failed = ferror(file);
+    if(fclose(file) != 0){
+        failed = 1;
+    }
+    if(!failed && rename(temp, STATE_FILE) == 0){
+        return 0;
+    }
+    unlink(temp);
+    return -1;
+}
+
+int load_accounts(void){
+    FILE *file = fopen(STATE_FILE, "r");
+    if(file == NULL){
+        if(errno == ENOENT){
+            return 0;
+        }
+        return -1;
+    }
+
+    char line[BUFFER_SIZE + TOKEN_LEN + 64];
+    Account *a = NULL;
+    int complete = 0;
+
+    while(fgets(line, sizeof(line), file) != NULL){
+        if(strcmp(line, "END\n") == 0){
+            complete = 1;
+            break;
+        }
+        if(strchr(line, '\n') == NULL || line[1] != ' ' || !isdigit((unsigned char) line[2])){
+            break;
+        }
+
+        char *rest;
+        unsigned long id = strtoul(line + 2, &rest, 10);
+
+        if(line[0] == 'A' && *rest == ' '){
+            char *name = rest + 1;
+            char *token = strchr(name, ' ');
+            if(token == NULL){
+                break;
+            }
+
+            *token = '\0';
+            token++;
+            token[strcspn(token, "\n")] = '\0';
+
+            a = calloc(1, sizeof(*a));
+            if(a == NULL){
+                break;
+            }
+
+            a->id = id;
+            strcpy(a->name, name);
+            strcpy(a->token, token);
+            a->next = accounts;
+            accounts = a;
+
+            if(id >= next_client_id){
+                next_client_id = id + 1;
+            }
+        }
+        else if(line[0] == 'M' && a != NULL && strcmp(rest, "\n") == 0){
+            MutedClient *m = malloc(sizeof(*m));
+            if(m == NULL){
+                break;
+            }
+
+            m->id = id;
+            m->next = a->muted_clients;
+            a->muted_clients = m;
+        }
+        else if(line[0] == 'H' && a != NULL && *rest == ' '){
+            add_account_history(a, id, rest + 1);
+        }
+        else{
+            break;
+        }
+    }
+
+    if(fclose(file) != 0){
+        return -1;
+    }
+    if(complete){
+        return 0;
+    }
+    else{
+        return -1;
+    }
+}
 
 
 void connect_client(void *arg){
@@ -408,6 +540,16 @@ void connect_client(void *arg){
     insert_client_node(&clients, c);
     account->next = accounts;
     accounts = account;
+    if(save_accounts() != 0){
+        remove_client(c);
+        accounts = account->next;
+        next_client_id = account->id;
+        free(account);
+
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "Could not save account.");
+        return;
+    }
 
     snprintf(message, sizeof message, "Token: %s\nHi %s, you have successfully connected to the chat\n", account->token, account->name);
     reply_client(cr, message);
@@ -524,14 +666,50 @@ void say_client(void *arg){
             reply_client(cr, "Message too long.");
             return;
         }
-        add_history(message);
+
+        
+        size_t account_count = 0;
+        for(Account *a = accounts; a != NULL; a = a->next){
+        account_count++;
+        }
+        HistoryBackup *backups = calloc(account_count, sizeof(*backups));
+        if(backups == NULL){
+            pthread_rwlock_unlock(&clients_lock);
+            reply_client(cr, "Could not save message.");
+            return;
+        }
+        size_t changed = 0;
         Account *a = accounts;
         while(a != NULL){
-            if (check_if_muted(a->muted_clients, c->account->id) != 1){
-                add_account_history(a, c->account->id, message);
+            if(check_if_muted(a->muted_clients, c->account->id)){
+                a = a->next;
+                continue;
             }
+            HistoryBackup *backup = &backups[changed];
+            backup->account = a;
+            backup->slot = a->history_next;
+            backup->old_count = a->history_count;
+            backup->old_entry = a->history[backup->slot];
+            add_account_history(a, c->account->id, message);
+            changed++;
             a = a->next;
         }
+
+        if(save_accounts() != 0){
+            for(size_t i = 0; i < changed; i++){
+                HistoryBackup *backup = &backups[i];
+                Account *a = backup->account;
+                a->history[backup->slot] = backup->old_entry;
+                a->history_next = backup->slot;
+                a->history_count = backup->old_count;
+            }
+            free(backups);
+            pthread_rwlock_unlock(&clients_lock);
+            reply_client(cr, "Could not save message.");
+            return;
+        }
+        free(backups);
+        add_history(message);
         say_clients(clients, cr->sd, message, c->account);
     }
 
@@ -580,9 +758,30 @@ void sayto_client(void *arg){
             pthread_rwlock_unlock(&clients_lock);
             return;
         }
-        snprintf(message, sizeof(message), "%s: %s\n", c_sender->account->name, start_point_r);  
+        int length = snprintf(message, sizeof(message), "%s: %s\n", c_sender->account->name, start_point_r);  
+        if(length < 0){
+            pthread_rwlock_unlock(&clients_lock);
+            reply_client(cr, "Can not generate message.");
+            return;
+        }
+        else if(length >= sizeof(message)){
+            pthread_rwlock_unlock(&clients_lock);
+            reply_client(cr, "Message too long.");
+            return;
+        }
 
+        int old_next = target_c->history_next;
+        int old_count = target_c->history_count;
+        HistoryEntry old_entry = target_c->history[old_next];
         add_account_history(target_c, c_sender->account->id, message);
+        if(save_accounts() != 0){
+            target_c->history[old_next] = old_entry;
+            target_c->history_next = old_next;
+            target_c->history_count = old_count;
+            pthread_rwlock_unlock(&clients_lock);
+            reply_client(cr, "Could not save message.");
+            return;
+        }
         if (target_c->online){
             Client *c_target = find_client_by_name(clients, target_client);
             if (c_target != NULL){
@@ -631,7 +830,16 @@ void rename_client(void *arg){
         reply_client(cr, "Username already exists.");
         return;
     }
-    strcpy(c->account->name,cr->text);
+    char old_name[sizeof(c->account->name)];
+    strcpy(old_name, c->account->name);
+    strcpy(c->account->name, cr->text);
+
+    if(save_accounts() != 0){
+        strcpy(c->account->name, old_name);
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "Could not save username.");
+        return;
+    }
     pthread_rwlock_unlock(&clients_lock);
 
     snprintf(message, sizeof(message), "You are now known as %s.\n", cr->text);
@@ -662,6 +870,13 @@ void mute_client(void *arg){
     m->id = target->account->id;
     m->next = sender->account->muted_clients;
     sender->account->muted_clients = m;
+    if(save_accounts() != 0){
+        sender->account->muted_clients = m->next;
+        free(m);
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "Could not save mute list.");
+        return;
+    }
     pthread_rwlock_unlock(&clients_lock);
 
 }
@@ -687,6 +902,17 @@ void unmute_client(void *arg){
             }
             else{
                 previous_m->next = m->next;
+            }
+            if(save_accounts() != 0){
+                if(previous_m == NULL){
+                    sender->account->muted_clients = m;
+                }
+                else{
+                    previous_m->next = m;
+                }
+                pthread_rwlock_unlock(&clients_lock);
+                reply_client(cr, "Could not save mute list.");
+                return;
             }
             free(m);
             break;
@@ -724,7 +950,6 @@ void kick_client(void *arg){
     udp_socket_write(cr->sd, &target->address ,message_to_target, strlen(message_to_target) + 1);
     remove_client(target);
     say_clients(clients, cr->sd, broadcast_message, NULL);
-
     pthread_rwlock_unlock(&clients_lock);
 }
 
@@ -919,6 +1144,11 @@ void *listener_thread(void *arg){
 int main(int argc, char *argv[]){
     int sd = udp_socket_open(SERVER_PORT);
     assert(sd > -1);
+
+    if(load_accounts() != 0){
+        fprintf(stderr, "Could not load %s.\n", STATE_FILE);
+        return EXIT_FAILURE;
+    }
 
     pthread_t listener;
     pthread_t ping;
