@@ -4,10 +4,13 @@
 #include <pthread.h>
 #include <ctype.h>
 #include <time.h>
+#include <sys/random.h>
 
 #define HISTORY_SIZE 15
 #define INACTIVE_TIME 300
 #define PING_TIMEOUT 10
+#define TOKEN_BYTES 32
+#define TOKEN_LEN 64
 
 
 
@@ -16,12 +19,29 @@ typedef struct MutedClient {
     struct MutedClient *next;
 } MutedClient;
 
+typedef struct HistoryEntry{
+    unsigned long sender_id;
+    char text[BUFFER_SIZE];
+} HistoryEntry;
+
+typedef struct Account {
+    unsigned long id;
+    char name[BUFFER_SIZE];
+    char token[65];
+    int online;
+    MutedClient *muted_clients;
+    HistoryEntry history[HISTORY_SIZE];
+    int history_next;
+    int history_count;
+
+    struct Account *next;
+} Account;
+
 typedef struct Client {
     struct sockaddr_in address;
-    char name[BUFFER_SIZE];
 
-    unsigned long id;
-    MutedClient *muted_clients;
+    Account *account;
+
     time_t last_active_time;
     time_t ping_sent_time;
     int waiting_ping;
@@ -42,6 +62,7 @@ typedef struct Request {
 Client *clients = NULL;
 Client *active_clients = NULL;
 Client *waiting_clients = NULL;
+Account *accounts = NULL;
 
 char history[HISTORY_SIZE][BUFFER_SIZE];
 int history_next = 0;
@@ -89,13 +110,24 @@ Client *find_client(struct sockaddr_in *address){
     return NULL;
 }
 
-Client *find_client_by_name(char *name){
+Client *find_client_by_name(const char *name) {
     Client *c = clients;
-    while(c != NULL){
-        if(strcmp(c->name, name) == 0){
+    while (c != NULL) {
+        if (strcmp(c->account->name, name) == 0) {
             return c;
         }
         c = c->next;
+    }
+    return NULL;
+}
+
+Account *find_account_by_name(char *name){
+    Account *a = accounts;
+    while(a != NULL){
+        if(strcmp(a->name, name) == 0){
+            return a;
+        }
+        a = a->next;
     }
     return NULL;
 }
@@ -168,13 +200,7 @@ void remove_client(Client *target){
             else{
                 remove_activity(&active_clients, c);
             }
-
-            MutedClient *m = c->muted_clients;
-            while(m != NULL){
-                MutedClient *next_m = m->next;
-                free(m);
-                m = next_m;
-            }
+            c->account->online = 0;
             free(c);
             return;
         }
@@ -234,11 +260,53 @@ void refresh_activity(Request *cr){
 }
 
 int valid_username(char name[]){
-    if (strchr(name,' ') != NULL || strchr(name,'$') != NULL || name[0] == '\0'){
+    if (strchr(name,' ') != NULL || strchr(name,'$') != NULL || name[0] == '\0' || strchr(name,'\t') != NULL){
         return 0;
     }
     return 1;
 }
+
+int get_token(char token[TOKEN_LEN + 1]){
+
+    unsigned char bytes[TOKEN_BYTES];
+    const char hex[] = "0123456789abcdef";
+
+    if(getentropy(bytes, sizeof(bytes)) != 0){
+        return -1;
+    }
+
+    for(int i = 0; i < TOKEN_BYTES; i++){
+        token[2 * i] = hex[bytes[i] >> 4];
+        token[2 * i + 1] = hex[bytes[i] & 0x0F];
+    }
+
+    token[TOKEN_LEN] = '\0';
+
+    return 0;
+}
+
+void add_account_history(Account *recipient, unsigned long sender_id, const char *message) {
+    int p = recipient->history_next;
+    HistoryEntry *entry = &recipient->history[p];
+    entry->sender_id = sender_id;
+    snprintf(entry->text, sizeof entry->text, "%s", message);
+    recipient->history_next = (p + 1) % HISTORY_SIZE;
+    if (recipient->history_count < HISTORY_SIZE) {
+        recipient->history_count++;
+    }
+}
+
+void send_account_history(Request *cr, Account *account) {
+    int p = (account->history_next + HISTORY_SIZE - account->history_count) % HISTORY_SIZE;
+    for (int i = 0; i < account->history_count; i++) {
+        HistoryEntry *entry = &account->history[p];
+        if (!check_if_muted(account->muted_clients, entry->sender_id)) {
+            reply_client(cr, entry->text);
+        }
+        p = (p + 1) % HISTORY_SIZE;
+    }
+}
+
 
 
 void connect_client(void *arg){
@@ -251,7 +319,7 @@ void connect_client(void *arg){
         reply_client(cr, "You are already connected.");
         return;
     }
-    if(find_client_by_name(cr->text) != NULL){
+    if(find_account_by_name(cr->text) != NULL){
         pthread_rwlock_unlock(&clients_lock);
         reply_client(cr, "Username already exists.");
         return;
@@ -262,17 +330,28 @@ void connect_client(void *arg){
         return;
     }
 
+    char token[TOKEN_LEN+1];
+    if(get_token(token) != 0){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "Token generation failed.");
+        return;
+    }
     Client *c = calloc(1, sizeof(*c));
-    if(c == NULL){
+    Account *account = calloc(1, sizeof(*account));
+    if(c == NULL || account == NULL){
         pthread_rwlock_unlock(&clients_lock);
         perror("calloc");
         return;
     }
-    c->id = next_client_id;
+
+    c->account = account;
+    account->id = next_client_id;
     next_client_id ++;
-    c->muted_clients = NULL;
+    account->muted_clients = NULL;
+    strcpy(account->token, token);
+    account->online = 1;
     c->address = cr->sender;
-    strcpy(c->name, cr->text);
+    strcpy(account->name, cr->text);
 
     c->last_active_time = current_time();
     c->ping_sent_time = 0;
@@ -282,8 +361,10 @@ void connect_client(void *arg){
 
     c->next = clients;
     clients = c;
+    account->next = accounts;
+    accounts = account;
 
-    snprintf(message, sizeof(message), "Hi %s, you have successfully connected to the chat\n", cr->text);
+    snprintf(message, sizeof message, "Token: %s\nHi %s, you have successfully connected to the chat\n", account->token, account->name);
     reply_client(cr, message);
     reply_client(cr, "This is chat history.");
 
@@ -304,10 +385,76 @@ void connect_client(void *arg){
     pthread_rwlock_unlock(&clients_lock);
 }
 
+void reconnect_client(void *arg){
+    Request *cr = (Request *) arg;
+    char target_account[BUFFER_SIZE];
+    char *p = strchr(cr->text, ' ');
+
+    pthread_rwlock_wrlock(&clients_lock);
+    Client *test = find_client(&cr->sender);
+    if(test != NULL){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "You are already connected.");
+        return;
+    }
+    if(p == NULL){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "Invalid command.");
+        return;
+    }
+    
+    size_t len_c = p - cr->text;
+    char *start_point_r = p + 1;
+    while(isspace((unsigned char)*start_point_r)){
+        start_point_r++;
+    }
+    memcpy(target_account, cr->text, len_c);
+    target_account[len_c] = '\0';
+
+    Account *a_target = find_account_by_name(target_account);
+    if(a_target == NULL){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr,"No account finded.");
+        return;
+    }
+    else if(strcmp(a_target->token,start_point_r) != 0){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr,"Invalid access.");
+        return;
+    }
+    else if(a_target->online == 1){
+        pthread_rwlock_unlock(&clients_lock);
+        reply_client(cr, "Account is already online.");
+        return;
+}
+    
+    Client *c = calloc(1, sizeof(*c));
+    if(c == NULL){
+        pthread_rwlock_unlock(&clients_lock);
+        perror("calloc");
+        return;
+    }
+
+    a_target->online = 1;
+    c->account = a_target;
+    c->address = cr->sender;
+    c->last_active_time = current_time();
+    c->ping_sent_time = 0;
+    c->waiting_ping = 0;
+    c->activity_next = NULL;
+    insert_activity(&active_clients, c);
+    c->next = clients;
+    clients = c;
+    
+    reply_client(cr,"You are successfully reconnected.");
+    send_account_history(cr, a_target);
+    pthread_rwlock_unlock(&clients_lock);
+}
+
 void say_client(void *arg){
     Request *cr = (Request *) arg;
 
-    pthread_rwlock_rdlock(&clients_lock);
+    pthread_rwlock_wrlock(&clients_lock);
     Client *c = find_client(&cr->sender);
 
     if(c == NULL){
@@ -323,10 +470,17 @@ void say_client(void *arg){
     else{
         Client *clients_list = clients;
         char message[BUFFER_SIZE];
-        snprintf(message, sizeof(message), "%s: %s\n", c->name, cr->text);
+        snprintf(message, sizeof(message), "%s: %s\n", c->account->name, cr->text);
         add_history(message);
+        Account *a = accounts;
+        while(a != NULL){
+            if (check_if_muted(a->muted_clients, c->account->id) != 1){
+                add_account_history(a, c->account->id, message);
+            }
+            a = a->next;
+        }
         while(clients_list != NULL){
-            if (check_if_muted(clients_list->muted_clients, c->id) != 1){
+            if (check_if_muted(clients_list->account->muted_clients, c->account->id) != 1){
                 udp_socket_write(cr->sd, &clients_list->address ,message, strlen(message) + 1);
             }
             clients_list = clients_list->next;
@@ -339,7 +493,7 @@ void say_client(void *arg){
 void sayto_client(void *arg){
     Request *cr = (Request *) arg;
 
-    pthread_rwlock_rdlock(&clients_lock);
+    pthread_rwlock_wrlock(&clients_lock);
     char target_client[BUFFER_SIZE], message[BUFFER_SIZE];
     char *p = strchr(cr->text, ' ');
     Client *c_sender = find_client(&cr->sender);
@@ -363,8 +517,8 @@ void sayto_client(void *arg){
         memcpy(target_client, cr->text, len_c);
         target_client[len_c] = '\0';
 
-        Client *c_target = find_client_by_name(target_client);
-        if(c_target == NULL){
+        Account *target_c = find_account_by_name(target_client);
+        if(target_c == NULL){
             pthread_rwlock_unlock(&clients_lock);
             reply_client(cr, "Client not found.");
             return;
@@ -374,12 +528,19 @@ void sayto_client(void *arg){
             reply_client(cr, "Message cannot be empty.");
             return;
         }
-        if(check_if_muted(c_target->muted_clients, c_sender->id)){
+        if(check_if_muted(target_c->muted_clients, c_sender->account->id)){
             pthread_rwlock_unlock(&clients_lock);
             return;
         }
-        snprintf(message, sizeof(message), "%s: %s\n", c_sender->name, start_point_r);
-        udp_socket_write(cr->sd, &c_target->address ,message, strlen(message) + 1);
+        snprintf(message, sizeof(message), "%s: %s\n", c_sender->account->name, start_point_r);  
+
+        add_account_history(target_c, c_sender->account->id, message);
+        if (target_c->online){
+            Client *c_target = find_client_by_name(target_client);
+            if (c_target != NULL){
+                udp_socket_write(cr->sd, &c_target->address, message, strlen(message) + 1);
+            }
+        }
     }
     pthread_rwlock_unlock(&clients_lock);
 }
@@ -416,13 +577,13 @@ void rename_client(void *arg){
         return;
     }
 
-    Client *target = find_client_by_name(cr->text);
-    if(target != NULL && target != c){
+    Account *target = find_account_by_name(cr->text);
+    if(target != NULL && target != c->account){
         pthread_rwlock_unlock(&clients_lock);
         reply_client(cr, "Username already exists.");
         return;
     }
-    strcpy(c->name,cr->text);
+    strcpy(c->account->name,cr->text);
     pthread_rwlock_unlock(&clients_lock);
 
     snprintf(message, sizeof(message), "You are now known as %s.\n", cr->text);
@@ -440,7 +601,7 @@ void mute_client(void *arg){
         reply_client(cr, "Client not found.");
         return;
     }
-    if(check_if_muted(sender->muted_clients, target->id)){
+    if(check_if_muted(sender->account->muted_clients, target->account->id)){
         pthread_rwlock_unlock(&clients_lock);
         return;
     }
@@ -450,9 +611,9 @@ void mute_client(void *arg){
         perror("calloc");
         return;
     }
-    m->id = target->id;
-    m->next = sender->muted_clients;
-    sender->muted_clients = m;
+    m->id = target->account->id;
+    m->next = sender->account->muted_clients;
+    sender->account->muted_clients = m;
     pthread_rwlock_unlock(&clients_lock);
 
 }
@@ -468,13 +629,13 @@ void unmute_client(void *arg){
         reply_client(cr, "Client not found.");
         return;
     }
-    MutedClient *m = sender->muted_clients;
+    MutedClient *m = sender->account->muted_clients;
     MutedClient *previous_m = NULL;
 
     while(m != NULL){
-        if(m->id == target->id){
+        if(m->id == target->account->id){
             if (previous_m == NULL){
-                sender->muted_clients = m->next;
+                sender->account->muted_clients = m->next;
             }
             else{
                 previous_m->next = m->next;
@@ -510,7 +671,7 @@ void kick_client(void *arg){
     }
     char message_to_target[BUFFER_SIZE], broadcast_message[BUFFER_SIZE];
     snprintf(message_to_target, sizeof(message_to_target), "You have been removed from the chat.\n");
-    snprintf(broadcast_message, sizeof(broadcast_message), "%s has been removed from the chat.\n", target->name);
+    snprintf(broadcast_message, sizeof(broadcast_message), "%s has been removed from the chat.\n", target->account->name);
 
     udp_socket_write(cr->sd, &target->address ,message_to_target, strlen(message_to_target) + 1);
     remove_client(target);
@@ -535,7 +696,7 @@ void *ping_thread(void *arg){
         time_t now = current_time();
         while(waiting_clients != NULL && now - waiting_clients->ping_sent_time >= PING_TIMEOUT){
             Client *c = waiting_clients;
-            printf("%s has timed out.\n", c->name);
+            printf("%s has timed out.\n", c->account->name);
             remove_client(c);
         }
 
@@ -556,6 +717,8 @@ void *ping_thread(void *arg){
     }
     return NULL;
 }
+
+
 
 void *worker_thread(void *arg){
     Request *cr = (Request *) arg;
@@ -624,6 +787,10 @@ void *worker_thread(void *arg){
     else if(strcmp(client_command, "kick") == 0){
         strcpy(cr->text, client_request);
         kick_client(cr);
+    }
+    else if(strcmp(client_command, "reconn") == 0){
+        strcpy(cr->text, client_request);
+        reconnect_client(cr);
     }
     else{
         reply_client(cr,"Unknown Command.");
