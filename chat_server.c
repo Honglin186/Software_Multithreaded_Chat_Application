@@ -910,7 +910,7 @@ void *listener_thread(void *arg){
             next_ticket++;
         }
         pthread_detach(worker);
-
+    }
     return NULL;
 }
 
