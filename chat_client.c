@@ -1,18 +1,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
-#include "udp.h"
+#include "tcp.c"
 
+#define SERVER_PORT 12000
+#define BUFFER_SIZE 1024
 #define ADMIN_PORT 6666
 #define CHAT_LOG "iChat.txt"
 
 //shared by all threads
-static int sd;
-static struct sockaddr_in server_addr;
+static TcpConnection conn;
 
 static void send_to_server(const char *text)
 {
-    udp_socket_write(sd, &server_addr, (char *)text, strlen(text) + 1);
+    tcp_socket_write(&conn, text);
 }
 
 // 1 if this server message means our session is over
@@ -34,15 +35,19 @@ static void *listener_thread(void *arg)
     }
 
     char buffer[BUFFER_SIZE];
-    struct sockaddr_in responder_addr;
 
     while (1) {
-        int rc = udp_socket_read(sd, &responder_addr, buffer, BUFFER_SIZE - 1);
-        if (rc <= 0) {
-            continue;
+        int rc = tcp_socket_read(&conn, buffer, BUFFER_SIZE);
+        if (rc != 1) {
+            printf("Connection to server closed.\n");
+            break;
         }
-        buffer[rc] = '\0';
-        buffer[strcspn(buffer, "\r\n")] = '\0';
+
+        // Strip only a trailing newline: the token message has one in the middle
+        size_t n = strlen(buffer);
+        while (n > 0 && (buffer[n - 1] == '\n' || buffer[n - 1] == '\r')) {
+            buffer[--n] = '\0';
+        }
 
         //server checking we're still here
         if (strcmp(buffer, "ping$") == 0) {
@@ -98,15 +103,18 @@ int main(int argc, char *argv[])
     int port = (argc > 1) ? atoi(argv[1]) : 0;
     const char *server_ip = (argc > 2) ? argv[2] : "127.0.0.1";
 
-    sd = udp_socket_open(port);
-    assert(sd > -1);
-
-    if (set_socket_addr(&server_addr, server_ip, SERVER_PORT) != 0) {
-        fprintf(stderr, "Invalid server IP: %s\n", server_ip);
+    int sd = tcp_socket_connect(server_ip, SERVER_PORT, port);
+    if (sd < 0) {
+        fprintf(stderr, "Could not connect to server at %s:%d\n", server_ip, SERVER_PORT);
+        return 1;
+    }
+    if (tcp_connection_init(&conn, sd, NULL) < 0) {
+        fprintf(stderr, "Could not set up the connection\n");
+        close(sd);
         return 1;
     }
 
-    //ask OS which port we got
+    //ask OS which local port we got
     struct sockaddr_in my_addr;
     socklen_t len = sizeof(my_addr);
     getsockname(sd, (struct sockaddr *)&my_addr, &len);
@@ -119,9 +127,9 @@ int main(int argc, char *argv[])
     create_thread(&listener, listener_thread);
     create_thread(&sender, sender_thread);
 
-    pthread_detach(sender);   // it may be stuck in fgets when we finish
+    pthread_detach(sender);  
     pthread_join(listener, NULL);
 
-    close(sd);
+    tcp_connection_destroy(&conn);
     return 0;
 }
