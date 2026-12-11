@@ -1,11 +1,11 @@
 #include <stdio.h>
 #include <stdlib.h>
-#include "udp.h"
 #include <pthread.h>
 #include <ctype.h>
 #include <time.h>
 #include <sys/random.h>
 #include <errno.h>
+#include "tcp.c"
 
 #define HISTORY_SIZE 15
 #define INACTIVE_TIME 300
@@ -13,6 +13,8 @@
 #define TOKEN_BYTES 32
 #define TOKEN_LEN 64
 #define STATE_FILE "accounts.txt"
+#define BUFFER_SIZE 1024
+#define SERVER_PORT 12000
 
 
 
@@ -40,7 +42,7 @@ typedef struct Account {
 } Account;
 
 typedef struct Client {
-    struct sockaddr_in address;
+    TcpConnection *connection;
 
     Account *account;
 
@@ -56,11 +58,8 @@ typedef struct Client {
 } Client;
 
 typedef struct Request {
-    struct sockaddr_in sender;
+    TcpConnection *connection;
     char text[BUFFER_SIZE];
-    int sd;
-    unsigned long broadcast_ticket;
-    struct Request *older;
 } Request;
 
 typedef struct HistoryBackup{
@@ -72,7 +71,6 @@ typedef struct HistoryBackup{
 
 
 #include "avl_tree.c"
-#include "tcp.c"
 
 
 Client *clients = NULL;
@@ -88,16 +86,10 @@ unsigned long next_client_id = 0;
 
 pthread_rwlock_t clients_lock = PTHREAD_RWLOCK_INITIALIZER;
 pthread_rwlock_t history_lock = PTHREAD_RWLOCK_INITIALIZER;
-pthread_mutex_t broadcast_lock = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t broadcast_turn = PTHREAD_COND_INITIALIZER;
-unsigned long serving_ticket = 0;
-Request *pending_requests = NULL;
-pthread_mutex_t request_lock = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t request_changed = PTHREAD_COND_INITIALIZER;
 
 
 void reply_client(Request *cr, char *message){
-    udp_socket_write(cr->sd, &cr->sender, message, strlen(message) + 1);
+    tcp_socket_write(cr->connection, message);
 }
 
 time_t current_time(void){
@@ -116,10 +108,10 @@ time_t last_activity_time(Client *c){
     return c->last_active_time;
 }
 
-Client *find_client(struct sockaddr_in *address){
+Client *find_client(int sd){
     Client *root = clients;
     while(root != NULL){
-        int order = compare_address(address, &root->address);
+        int order = compare_socket(sd, root->connection->sd);
         if(order == 0){
             return root;
         }
@@ -209,7 +201,7 @@ void remove_activity(Client **head, Client *target){
 }
 
 void remove_client(Client *target){
-    if(target == NULL || find_client(&target->address) != target){
+    if(target == NULL || find_client(target->connection->sd) != target){
         return;
     }
 
@@ -239,7 +231,7 @@ void add_history(char *message){
 
 void record_activity(Request *cr){
     pthread_rwlock_wrlock(&clients_lock);
-    Client *c = find_client(&cr->sender);
+    Client *c = find_client(cr->connection->sd);
 
     if(c == NULL){
         pthread_rwlock_unlock(&clients_lock);
@@ -260,7 +252,7 @@ void record_activity(Request *cr){
 void refresh_activity(Request *cr){
     pthread_rwlock_wrlock(&clients_lock);
 
-    Client *c = find_client(&cr->sender);
+    Client *c = find_client(cr->connection->sd);
     if(c == NULL || c->waiting_ping == 0){
         pthread_rwlock_unlock(&clients_lock);
         return;
@@ -330,35 +322,9 @@ void say_clients(Client *root, int sd, char *message, const Account *sender){
 
     say_clients(root->left, sd, message, sender);
     if(sender == NULL || check_if_muted(root->account->muted_clients, sender->id) == 0){
-        udp_socket_write(sd, &root->address, message, strlen(message) + 1);
+        tcp_socket_write(root->connection, message);
     }
     say_clients(root->right, sd, message, sender);
-}
-
-int has_earlier_request(Request *cr){
-    Request *p = cr->older;
-    while(p != NULL){
-        if(compare_address(&p->sender, &cr->sender) == 0){
-            return 1;
-        }
-        p = p->older;
-    }
-    return 0;
-}
-
-void finish_request(Request *cr){
-    pthread_mutex_lock(&request_lock);
-
-    Request **slot = &pending_requests;
-    while(*slot != cr){
-        assert(*slot != NULL);
-        slot = &(*slot)->older;
-    }
-    *slot = cr->older;
-
-    pthread_cond_broadcast(&request_changed);
-    pthread_mutex_unlock(&request_lock);
-    free(cr);
 }
 
 int save_accounts(void){
@@ -490,7 +456,7 @@ void connect_client(void *arg){
     Request *cr = (Request *) arg;
 
     pthread_rwlock_wrlock(&clients_lock);
-    if(find_client(&cr->sender) != NULL){
+    if(find_client(cr->connection->sd) != NULL){
         pthread_rwlock_unlock(&clients_lock);
         reply_client(cr, "You are already connected.");
         return;
@@ -528,7 +494,7 @@ void connect_client(void *arg){
     account->muted_clients = NULL;
     strcpy(account->token, token);
     account->online = 1;
-    c->address = cr->sender;
+    c->connection = cr->connection;
     strcpy(account->name, cr->text);
 
     c->last_active_time = current_time();
@@ -578,7 +544,7 @@ void reconnect_client(void *arg){
     char *p = strchr(cr->text, ' ');
 
     pthread_rwlock_wrlock(&clients_lock);
-    Client *test = find_client(&cr->sender);
+    Client *test = find_client(cr->connection->sd);
     if(test != NULL){
         pthread_rwlock_unlock(&clients_lock);
         reply_client(cr, "You are already connected.");
@@ -624,7 +590,7 @@ void reconnect_client(void *arg){
 
     a_target->online = 1;
     c->account = a_target;
-    c->address = cr->sender;
+    c->connection = cr->connection;
     c->last_active_time = current_time();
     c->ping_sent_time = 0;
     c->waiting_ping = 0;
@@ -641,7 +607,7 @@ void say_client(void *arg){
     Request *cr = (Request *) arg;
 
     pthread_rwlock_wrlock(&clients_lock);
-    Client *c = find_client(&cr->sender);
+    Client *c = find_client(cr->connection->sd);
 
     if(c == NULL){
         pthread_rwlock_unlock(&clients_lock);
@@ -710,7 +676,7 @@ void say_client(void *arg){
         }
         free(backups);
         add_history(message);
-        say_clients(clients, cr->sd, message, c->account);
+        say_clients(clients, cr->connection->sd, message, c->account);
     }
 
     pthread_rwlock_unlock(&clients_lock);
@@ -722,7 +688,7 @@ void sayto_client(void *arg){
     pthread_rwlock_wrlock(&clients_lock);
     char target_client[BUFFER_SIZE], message[BUFFER_SIZE];
     char *p = strchr(cr->text, ' ');
-    Client *c_sender = find_client(&cr->sender);
+    Client *c_sender = find_client(cr->connection->sd);
 
     if(c_sender == NULL){
         pthread_rwlock_unlock(&clients_lock);
@@ -785,7 +751,7 @@ void sayto_client(void *arg){
         if (target_c->online){
             Client *c_target = find_client_by_name(clients, target_client);
             if (c_target != NULL){
-                udp_socket_write(cr->sd, &c_target->address, message, strlen(message) + 1);
+                tcp_socket_write(c_target->connection, message);
             }
         }
     }
@@ -796,15 +762,12 @@ void disconn_client(void *arg){
     Request *cr = (Request *) arg;
 
     pthread_rwlock_wrlock(&clients_lock);
-    Client *c = find_client(&cr->sender);
-    if(c == NULL){
-        pthread_rwlock_unlock(&clients_lock);
-        return;
+    Client *c = find_client(cr->connection->sd);
+    if(c != NULL){
+        remove_client(c);
     }
-    remove_client(c);
+    session_finish(cr->connection, "Disconnected. Bye!");
     pthread_rwlock_unlock(&clients_lock);
-
-    reply_client(cr, "Disconnected. Bye!");
 }
 
 void rename_client(void *arg){
@@ -812,7 +775,7 @@ void rename_client(void *arg){
     char message[BUFFER_SIZE];
 
     pthread_rwlock_wrlock(&clients_lock);
-    Client *c = find_client(&cr->sender);
+    Client *c = find_client(cr->connection->sd);
     if(c == NULL){
         pthread_rwlock_unlock(&clients_lock);
         reply_client(cr, "You are not connected.");
@@ -850,7 +813,7 @@ void mute_client(void *arg){
     Request *cr = (Request *) arg;
 
     pthread_rwlock_wrlock(&clients_lock);
-    Client *sender = find_client(&cr->sender);
+    Client *sender = find_client(cr->connection->sd);
     Client *target = find_client_by_name(clients, cr->text);
     if(sender == NULL || target == NULL){
         pthread_rwlock_unlock(&clients_lock);
@@ -885,7 +848,7 @@ void unmute_client(void *arg){
     Request *cr = (Request *) arg;
 
     pthread_rwlock_wrlock(&clients_lock);
-    Client *sender = find_client(&cr->sender);
+    Client *sender = find_client(cr->connection->sd);
     Client *target = find_client_by_name(clients, cr->text);
     if(sender == NULL || target == NULL){
         pthread_rwlock_unlock(&clients_lock);
@@ -925,13 +888,13 @@ void unmute_client(void *arg){
 
 void kick_client(void *arg){
     Request *cr = (Request *) arg;
-    if(ntohs(cr->sender.sin_port) != 6666){
+    if(ntohs(cr->connection->address.sin_port) != 6666){
         reply_client(cr, "No Permission.");
         return;
     }
 
     pthread_rwlock_wrlock(&clients_lock);
-    Client *sender = find_client(&cr->sender);
+    Client *sender = find_client(cr->connection->sd);
     if(sender == NULL){
         pthread_rwlock_unlock(&clients_lock);
         reply_client(cr, "You are not connected.");
@@ -947,9 +910,9 @@ void kick_client(void *arg){
     snprintf(message_to_target, sizeof(message_to_target), "You have been removed from the chat.\n");
     snprintf(broadcast_message, sizeof(broadcast_message), "%s has been removed from the chat.\n", target->account->name);
 
-    udp_socket_write(cr->sd, &target->address ,message_to_target, strlen(message_to_target) + 1);
+    session_finish(target->connection, message_to_target);
     remove_client(target);
-    say_clients(clients, cr->sd, broadcast_message, NULL);
+    say_clients(clients, cr->connection->sd, broadcast_message, NULL);
     pthread_rwlock_unlock(&clients_lock);
 }
 
@@ -965,6 +928,7 @@ void *ping_thread(void *arg){
         while(waiting_clients != NULL && now - waiting_clients->ping_sent_time >= PING_TIMEOUT){
             Client *c = waiting_clients;
             printf("%s has timed out.\n", c->account->name);
+            session_abort(c->connection);
             remove_client(c);
         }
 
@@ -977,7 +941,7 @@ void *ping_thread(void *arg){
             insert_activity(&waiting_clients, c);
 
             char message[] = "ping$";
-            udp_socket_write(sd, &c->address, message, sizeof(message));
+            tcp_socket_write(c->connection, message);
         }
 
         pthread_rwlock_unlock(&clients_lock);
@@ -988,15 +952,7 @@ void *ping_thread(void *arg){
 
 
 
-void *worker_thread(void *arg){
-    Request *cr = (Request *) arg;
-
-    pthread_mutex_lock(&request_lock);
-    while(has_earlier_request(cr)){
-        pthread_cond_wait(&request_changed, &request_lock);
-    }
-    pthread_mutex_unlock(&request_lock);
-
+void *handle_request(Request *cr){
     char client_command[BUFFER_SIZE], client_request[BUFFER_SIZE];
     char *p = strchr(cr->text, '$');
 
@@ -1017,27 +973,16 @@ void *worker_thread(void *arg){
         memcpy(client_request, start_point_r, strlen(start_point_r) + 1);
     }
     else{
-        finish_request(cr);
-        return NULL;
+        return;
     }
 
-    if (strcmp(client_command, "conn") == 0){
+    if(strcmp(client_command, "conn") == 0){
         strcpy(cr->text, client_request);
         connect_client(cr);
     }
     else if(strcmp(client_command, "say") == 0){
         strcpy(cr->text, client_request);
-        pthread_mutex_lock(&broadcast_lock);
-
-    // wait until it is this request's turn
-        while(cr->broadcast_ticket != serving_ticket){
-            pthread_cond_wait(&broadcast_turn, &broadcast_lock);
-        }
-
         say_client(cr);
-        serving_ticket++;
-        pthread_cond_broadcast(&broadcast_turn);
-        pthread_mutex_unlock(&broadcast_lock);
     }
     else if(strcmp(client_command, "sayto") == 0){
         strcpy(cr->text, client_request);
@@ -1068,71 +1013,80 @@ void *worker_thread(void *arg){
         reconnect_client(cr);
     }
     else{
-        reply_client(cr,"Unknown Command.");
+        reply_client(cr, "Unknown Command.");
+    }
+}
+
+void *client_thread(void *arg){
+    TcpConnection *connection = arg;
+    while(!atomic_load(&connection->stopped)){
+        Request cr;
+        cr.connection = connection;
+        int rc = tcp_socket_read(connection, cr.text, sizeof cr.text);
+        if(rc != 1 || atomic_load(&connection->stopped)){
+            break;
+        }
+
+        cr.text[strcspn(cr.text, "\r\n")] = '\0';
+        if(strcmp(cr.text, "ret-ping$") == 0){
+            refresh_activity(&cr);
+            continue;
+        }
+        record_activity(&cr);
+        handle_request(&cr);
     }
 
+    if(!atomic_exchange(&connection->stopped, true)){
+        shutdown(connection->sd, SHUT_RDWR);
+    }
 
-    finish_request(cr);
+    pthread_rwlock_wrlock(&clients_lock);
+    Client *c = find_client(connection->sd);
+    if(c != NULL){
+        remove_client(c);
+    }
+    pthread_rwlock_unlock(&clients_lock);
+
+    tcp_connection_destroy(connection);
+    free(connection);
     return NULL;
 }
 
 void *listener_thread(void *arg){
-    int sd = *(int *)arg;
-    unsigned long next_ticket = 0;
-    printf("Listener thread started on port %d\n", SERVER_PORT);
-    while (1) {
-        // Storage for request and response messages
+    int listen_sd = *(int *)arg;
+    while(1){
+        struct sockaddr_in address;
+        socklen_t len = sizeof address;
 
-        // Demo code (remove later)
-        printf("Server is listening on port %d\n", SERVER_PORT);
-
-        // Variable to store incoming client's IP address and port
-    
-        // This function reads incoming client request from
-        // the socket at sd.
-        // (See details of the function in udp.h)
-        Request *client_requests = malloc(sizeof *client_requests);
-        if (client_requests == NULL) {
-            perror("malloc");
-            return NULL;
-        }
-        client_requests->sd = sd;
-        int rc = udp_socket_read(sd, &client_requests->sender, client_requests->text, sizeof client_requests->text - 1);
-        if (rc <= 0){
-            free(client_requests);
+        int client_sd = accept(listen_sd, (struct sockaddr *)&address, &len);
+        if(client_sd < 0){
+            if(errno == EINTR){
+                continue;
+            }
+            perror("accept");
+            sleep(1);
             continue;
         }
-        client_requests->text[rc] = '\0';
 
-        client_requests->text[strcspn(client_requests->text, "\r\n")] = '\0';
-        if(strcmp(client_requests->text, "ret-ping$") == 0){
-            refresh_activity(client_requests);
-            free(client_requests);
+        TcpConnection *connection = malloc(sizeof *connection);
+        if(connection == NULL){
+            close(client_sd);
             continue;
         }
-        record_activity(client_requests);
-        
-        // check whether this is a broadcast request
-        int is_broadcast = strncmp(client_requests->text, "say$", 4) == 0;
-        // assign a ticket
-        if(is_broadcast){
-            client_requests->broadcast_ticket = next_ticket;
-        }
 
-        pthread_mutex_lock(&request_lock);
-        client_requests->older = pending_requests;
-        pending_requests = client_requests;
-        pthread_mutex_unlock(&request_lock);
+        if(tcp_connection_init(connection, client_sd, &address) < 0){
+            close(client_sd);
+            free(connection);
+            continue;
+        }
 
         pthread_t worker;
-        rc = pthread_create(&worker, NULL, worker_thread, client_requests);
+        int rc = pthread_create(&worker, NULL, client_thread, connection);
+
         if(rc != 0){
-            fprintf(stderr, "pthread_create: %s\n", strerror(rc));
-            finish_request(client_requests);
+            tcp_connection_destroy(connection);
+            free(connection);
             continue;
-        }
-        if(is_broadcast == 1){
-            next_ticket++;
         }
         pthread_detach(worker);
     }
@@ -1142,8 +1096,12 @@ void *listener_thread(void *arg){
 
 
 int main(int argc, char *argv[]){
-    int sd = udp_socket_open(SERVER_PORT);
-    assert(sd > -1);
+    signal(SIGPIPE, SIG_IGN);
+    int sd = tcp_socket_open(SERVER_PORT);
+    if(sd < 0){
+        perror("tcp_socket_open");
+        return EXIT_FAILURE;
+    }
 
     if(load_accounts() != 0){
         fprintf(stderr, "Could not load %s.\n", STATE_FILE);

@@ -4,24 +4,11 @@
 
 
 
-int compare_address(const struct sockaddr_in *a, const struct sockaddr_in *b){
-    uint32_t ip_a = a->sin_addr.s_addr;
-    uint32_t ip_b = b->sin_addr.s_addr;
-
-    if(ip_a < ip_b){
+int compare_socket(int a, int b){
+    if(a < b){
         return -1;
     }
-    if(ip_a > ip_b){
-        return 1;
-    }
-
-    uint16_t port_a = a->sin_port;
-    uint16_t port_b = b->sin_port;
-
-    if(port_a < port_b){
-        return -1;
-    }
-    if(port_a > port_b){
+    if(a > b){
         return 1;
     }
     return 0;
@@ -107,7 +94,7 @@ void insert_client_node(Client **root, Client *target){
         return;
     }
 
-    int order = compare_address(&target->address, &c->address);
+    int order = compare_socket(target->connection->sd, c->connection->sd);
     if(order < 0){
         insert_client_node(&c->left, target);
     }
@@ -140,7 +127,7 @@ void separate_client_node(Client **root, Client *target){
         return;
     }
 
-    int order = compare_address(&target->address, &c->address);
+    int order = compare_socket(target->connection->sd, c->connection->sd);
     if(order < 0){
         separate_client_node(&c->left, target);
     }
