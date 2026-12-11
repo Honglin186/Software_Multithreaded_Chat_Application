@@ -128,7 +128,7 @@ void tcp_connection_destroy(TcpConnection *c){
     pthread_mutex_destroy(&c->send_lock);
 }
 
-int tcp_socket_write(TcpConnection *c, const char *message){
+int tcp_socket_write(TcpConnection *c, const char *message, bool last){
     size_t length = strlen(message) + 1;
     size_t sent = 0;
 
@@ -146,10 +146,12 @@ int tcp_socket_write(TcpConnection *c, const char *message){
             continue;
         }
         if(n <= 0){
-            tcp_connection_stop(c);
             break;
         }
         sent += (size_t)n;
+    }
+    if (last || sent != length){
+        tcp_connection_stop(c);
     }
 
     pthread_mutex_unlock(&c->send_lock);

@@ -89,7 +89,7 @@ pthread_rwlock_t history_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 
 void reply_client(Request *cr, char *message){
-    tcp_socket_write(cr->connection, message);
+    tcp_socket_write(cr->connection, message, false);
 }
 
 time_t current_time(void){
@@ -322,7 +322,7 @@ void say_clients(Client *root, int sd, char *message, const Account *sender){
 
     say_clients(root->left, sd, message, sender);
     if(sender == NULL || check_if_muted(root->account->muted_clients, sender->id) == 0){
-        tcp_socket_write(root->connection, message);
+        tcp_socket_write(root->connection, message, false);
     }
     say_clients(root->right, sd, message, sender);
 }
@@ -456,6 +456,10 @@ void connect_client(void *arg){
     Request *cr = (Request *) arg;
 
     pthread_rwlock_wrlock(&clients_lock);
+    if (atomic_load(&cr->connection->stopped)) {
+        pthread_rwlock_unlock(&clients_lock);
+        return;
+    }
     if(find_client(cr->connection->sd) != NULL){
         pthread_rwlock_unlock(&clients_lock);
         reply_client(cr, "You are already connected.");
@@ -506,6 +510,9 @@ void connect_client(void *arg){
     insert_client_node(&clients, c);
     account->next = accounts;
     accounts = account;
+
+    snprintf(message, sizeof message, "Token: %s\nHi %s, you have successfully connected to the chat\n", account->token, account->name);
+    reply_client(cr, message);
     if(save_accounts() != 0){
         remove_client(c);
         accounts = account->next;
@@ -516,9 +523,6 @@ void connect_client(void *arg){
         reply_client(cr, "Could not save account.");
         return;
     }
-
-    snprintf(message, sizeof message, "Token: %s\nHi %s, you have successfully connected to the chat\n", account->token, account->name);
-    reply_client(cr, message);
     reply_client(cr, "This is chat history.");
 
     pthread_rwlock_rdlock(&history_lock);
@@ -544,6 +548,10 @@ void reconnect_client(void *arg){
     char *p = strchr(cr->text, ' ');
 
     pthread_rwlock_wrlock(&clients_lock);
+    if (atomic_load(&cr->connection->stopped)) {
+        pthread_rwlock_unlock(&clients_lock);
+        return;
+    }
     Client *test = find_client(cr->connection->sd);
     if(test != NULL){
         pthread_rwlock_unlock(&clients_lock);
@@ -751,7 +759,7 @@ void sayto_client(void *arg){
         if (target_c->online){
             Client *c_target = find_client_by_name(clients, target_client);
             if (c_target != NULL){
-                tcp_socket_write(c_target->connection, message);
+                tcp_socket_write(c_target->connection, message, false);
             }
         }
     }
@@ -766,7 +774,7 @@ void disconn_client(void *arg){
     if(c != NULL){
         remove_client(c);
     }
-    session_finish(cr->connection, "Disconnected. Bye!");
+    tcp_socket_write(cr->connection, "Disconnected. Bye!", true);
     pthread_rwlock_unlock(&clients_lock);
 }
 
@@ -910,7 +918,7 @@ void kick_client(void *arg){
     snprintf(message_to_target, sizeof(message_to_target), "You have been removed from the chat.\n");
     snprintf(broadcast_message, sizeof(broadcast_message), "%s has been removed from the chat.\n", target->account->name);
 
-    session_finish(target->connection, message_to_target);
+    tcp_socket_write(target->connection, message_to_target, true);
     remove_client(target);
     say_clients(clients, cr->connection->sd, broadcast_message, NULL);
     pthread_rwlock_unlock(&clients_lock);
@@ -928,7 +936,7 @@ void *ping_thread(void *arg){
         while(waiting_clients != NULL && now - waiting_clients->ping_sent_time >= PING_TIMEOUT){
             Client *c = waiting_clients;
             printf("%s has timed out.\n", c->account->name);
-            session_abort(c->connection);
+            tcp_connection_stop(c->connection);
             remove_client(c);
         }
 
@@ -941,7 +949,7 @@ void *ping_thread(void *arg){
             insert_activity(&waiting_clients, c);
 
             char message[] = "ping$";
-            tcp_socket_write(c->connection, message);
+            tcp_socket_write(c->connection, message, false);
         }
 
         pthread_rwlock_unlock(&clients_lock);
@@ -952,7 +960,7 @@ void *ping_thread(void *arg){
 
 
 
-void *handle_request(Request *cr){
+void handle_request(Request *cr){
     char client_command[BUFFER_SIZE], client_request[BUFFER_SIZE];
     char *p = strchr(cr->text, '$');
 
@@ -1036,9 +1044,7 @@ void *client_thread(void *arg){
         handle_request(&cr);
     }
 
-    if(!atomic_exchange(&connection->stopped, true)){
-        shutdown(connection->sd, SHUT_RDWR);
-    }
+    tcp_connection_stop(connection);
 
     pthread_rwlock_wrlock(&clients_lock);
     Client *c = find_client(connection->sd);
