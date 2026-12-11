@@ -13,7 +13,7 @@ static TcpConnection conn;
 
 static void send_to_server(const char *text)
 {
-    tcp_socket_write(&conn, text);
+    tcp_socket_write(&conn, text, false);
 }
 
 // 1 if this server message means our session is over
